@@ -8,11 +8,12 @@
 - `node --check workbench/static/app.js` 通过。
 - `uv sync --frozen` 成功，版本与哈希已锁定。
 - 浏览器实际提交演示任务、审批、查看报告链接，完成固定任务评测并发布版本。
+- GitHub Actions 的 Ubuntu 验证通过：[运行记录](https://github.com/JYHzz1/agent-plus/actions/runs/46126964511)，对应功能提交 `b4569c3`，包含依赖安装、pytest 与 JavaScript 语法检查。
+- 简历检查通过：四个项目要点；面试官材料含 12 组问题，未使用具体函数、接口或源码文件作为提问前提。
 
 尚未验证：
 
 - 真实 LLM 服务调用与生成质量：当前未配置模型密钥。
 - 真实 OpenSandbox 容器执行及 Docker Compose 部署：当前机器没有 Docker。
-- GitHub Actions 的 Linux 运行结果：已提供 workflow，尚未推送远端运行。
 
 演示报告和演示评测使用内置资料，不作为模型能力、真实搜索或生产性能的证据。
