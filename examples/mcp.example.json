@@ -1,0 +1,7 @@
+{
+  "references": {
+    "transport": "stdio",
+    "command": ".venv/Scripts/python.exe",
+    "args": ["examples/reference_mcp.py"]
+  }
+}

@@ -1,0 +1,5 @@
+[
+  {"name":"Deep Agents","url":"https://github.com/langchain-ai/deepagents","summary":"提供规划、文件系统、Skills、Subagent 和上下文管理。"},
+  {"name":"LangGraph","url":"https://github.com/langchain-ai/langgraph","summary":"提供状态图、checkpoint 和 interrupt，用于持久化执行与人工介入。"},
+  {"name":"OpenSandbox","url":"https://github.com/opensandbox-group/OpenSandbox","summary":"提供隔离执行环境和生命周期 API；本地演示未连接此服务。"}
+]

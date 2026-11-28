@@ -1,0 +1,13 @@
+[project]
+name = "agent-workbench"
+version = "0.1.0"
+description = "An interview-oriented Agent control plane built on Deep Agents and LangGraph"
+requires-python = ">=3.12"
+dependencies = ["fastapi", "uvicorn", "deepagents==0.7.42", "langgraph-checkpoint-sqlite", "langchain-openai", "langchain-mcp-adapters", "httpx", "opensandbox==1.2.1"]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
