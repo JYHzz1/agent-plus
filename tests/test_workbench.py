@@ -20,7 +20,7 @@ def wait_run(client, rid, states, timeout=15):
 
 
 def start(client, **kwargs):
-    version = client.get("/api/versions").json()[0]
+    version = next(v for v in client.get("/api/versions").json() if v["config"]["preset"] == "research")
     response = client.post("/api/runs", json={"version_id": version["id"], "task": "测试研究报告", **kwargs})
     assert response.status_code == 201, response.text
     return response.json()

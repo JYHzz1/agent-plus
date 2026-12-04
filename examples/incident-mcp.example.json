@@ -1,0 +1,7 @@
+{
+  "incident-evidence": {
+    "transport": "stdio",
+    "command": ".venv/Scripts/python.exe",
+    "args": ["examples/incident_mcp.py"]
+  }
+}

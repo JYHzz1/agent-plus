@@ -1,0 +1,54 @@
+{
+  "incident_id": "INC-timeout",
+  "service": "payment-api",
+  "window": "2026-12-04 20:00–20:15 Asia/Shanghai（模拟）",
+  "evidence": [
+    {
+      "id": "metric",
+      "kind": "metrics",
+      "summary": "支付成功率下降集中于渠道 A。",
+      "data": {
+        "channel": "A",
+        "success_before": 0.998,
+        "success_after": 0.86,
+        "failed_requests": 210
+      }
+    },
+    {
+      "id": "log",
+      "kind": "logs",
+      "summary": "渠道 A 出现超时，其他渠道正常。",
+      "data": {
+        "error": "TIMEOUT",
+        "channel": "A"
+      }
+    },
+    {
+      "id": "deploy",
+      "kind": "deployment",
+      "summary": "支付服务近期发布记录。",
+      "data": {
+        "version": "pay-2026.12.04.2",
+        "timeout_before_ms": 3000,
+        "timeout_after_ms": 500
+      }
+    },
+    {
+      "id": "health",
+      "kind": "provider",
+      "summary": "渠道健康探测结果。",
+      "data": {
+        "status": "healthy"
+      }
+    },
+    {
+      "id": "runbook",
+      "kind": "runbook",
+      "summary": "先核实渠道健康与配置差异；变更相关性不能单独证明因果；处置需人工确认。",
+      "data": {
+        "owner": "payments-oncall",
+        "project": "PAY"
+      }
+    }
+  ]
+}

@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import uuid
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +40,23 @@ class Store:
             for field in ("published_scope", "published_evaluation_id"):
                 if field not in columns:
                     c.execute(f"ALTER TABLE versions ADD COLUMN {field} TEXT")
+            columns = {row["name"] for row in c.execute("PRAGMA table_info(runs)")}
+            for field, definition in {"manifest": "TEXT", "deadline": "REAL",
+                    "used_steps": "INTEGER DEFAULT 0", "model_calls": "INTEGER DEFAULT 0",
+                    "reserved_tokens": "INTEGER DEFAULT 0", "validation": "TEXT", "ticket": "TEXT"}.items():
+                if field not in columns:
+                    c.execute(f"ALTER TABLE runs ADD COLUMN {field} {definition}")
+            c.executescript("""
+            CREATE TABLE IF NOT EXISTS operations(
+              id TEXT PRIMARY KEY, run_id TEXT NOT NULL, payload_hash TEXT NOT NULL,
+              payload TEXT NOT NULL, status TEXT NOT NULL, ticket_id TEXT);
+            CREATE TABLE IF NOT EXISTS approvals(
+              operation_id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL,
+              approved INTEGER NOT NULL, actor TEXT NOT NULL, expires REAL NOT NULL, created TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS step_results(
+              run_id TEXT NOT NULL, node TEXT NOT NULL, result TEXT NOT NULL,
+              PRIMARY KEY(run_id,node));
+            """)
         if not self.versions():
             self.create_version("Research · 基础版", {
                 "preset": "research", "prompt": "完成任务时保留证据来源，先分析再交付。",
@@ -47,6 +65,12 @@ class Store:
             self.create_version("Repository · 仓库分析", {
                 "preset": "repository", "prompt": "分析工作区内仓库文件，给出证据支持的建议。",
                 "model": "", "max_steps": 40, "approval_required": True,
+            })
+        if not any(v["config"].get("preset") == "incident" for v in self.versions()):
+            self.create_version("Payment SRE · 支付故障排查", {
+                "preset": "incident", "prompt": "根据证据排查支付故障，区分事实与假设，证据不足时明确说明。",
+                "model": "", "max_steps": 40, "approval_required": True,
+                "max_model_calls": 4, "max_tokens": 40000, "max_seconds": 1800,
             })
 
     @contextmanager
@@ -84,10 +108,14 @@ class Store:
     def versions(self):
         return [self.version(r["id"]) for r in self.query("SELECT id FROM versions ORDER BY created DESC")]
 
-    def create_run(self, vid, task, mode):
+    def create_run(self, vid, task, mode, status="queued"):
+        from .runtime import canonical, make_manifest
+        config = self.version(vid)["config"]
+        skill_path = Path(__file__).parent / "skills" / ("incident" if config["preset"] == "incident" else "research") / "SKILL.md"
+        manifest = make_manifest(config, mode, skill_path.read_text(encoding="utf-8"))
         rid = uuid.uuid4().hex[:12]
-        self.execute("INSERT INTO runs(id,version_id,task,mode,status,created,updated) VALUES(?,?,?,?,?,?,?)",
-                     (rid, vid, task, mode, "queued", now(), now()))
+        self.execute("INSERT INTO runs(id,version_id,task,mode,status,created,updated,manifest,deadline) VALUES(?,?,?,?,?,?,?,?,?)",
+                     (rid, vid, task, mode, status, now(), now(), canonical(manifest), time.time() + config.get("max_seconds", 1800)))
         return self.run(rid)
 
     def run(self, rid):
@@ -96,14 +124,17 @@ class Store:
             return None
         row = rows[0]
         row["approval"] = json.loads(row["approval"]) if row["approval"] else None
+        for key in ("manifest", "validation", "ticket"):
+            row[key] = json.loads(row[key]) if row[key] else None
         return row
 
     def update_run(self, rid, **fields):
-        allowed = {"status", "error", "approval", "tokens", "elapsed"}
+        allowed = {"status", "error", "approval", "tokens", "elapsed", "manifest", "validation", "ticket"}
         if not fields.keys() <= allowed:
             raise ValueError("Invalid run fields")
-        if "approval" in fields and fields["approval"] is not None:
-            fields["approval"] = json.dumps(fields["approval"], ensure_ascii=False)
+        for key in ("approval", "manifest", "validation", "ticket"):
+            if key in fields and fields[key] is not None:
+                fields[key] = json.dumps(fields[key], ensure_ascii=False)
         fields["updated"] = now()
         self.execute(f"UPDATE runs SET {','.join(k+'=?' for k in fields)} WHERE id=?", (*fields.values(), rid))
 

@@ -14,6 +14,7 @@ from langgraph.types import Command, interrupt
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from .store import Store
+from .runtime import RuntimeViolation, charge, make_manifest, validate_manifest
 
 
 class DemoState(TypedDict, total=False):
@@ -41,6 +42,8 @@ class Engine:
     def launch(self, rid, decision=None):
         if rid in self.tasks and not self.tasks[rid].done():
             raise ValueError("Run is already executing")
+        if sum(not t.done() for t in self.tasks.values()) >= 50:
+            raise ValueError("Task queue is full (50 active tasks)")
         if decision is None:
             self.store.update_run(rid, status="queued")
         task = asyncio.create_task(self.execute(rid, decision))
@@ -154,12 +157,18 @@ class Engine:
                 run = self.store.run(rid)
                 if run["status"] == "cancelled":
                     return
-                config = self.store.version(run["version_id"])["config"]
+                manifest = run["manifest"]
+                if not manifest:
+                    # Explicit compatibility path for runs created before manifests.
+                    raise RuntimeViolation("Legacy run has no execution manifest; create a new run")
+                validate_manifest(manifest)
+                config = dict(manifest["config"])
+                config["model"] = manifest["resolved_model"]
+                is_incident = config["preset"] == "incident"
                 root = self.workspace(rid)
-                skill_dir = root / "skills" / "research"
+                skill_dir = root / "skills" / ("incident" if is_incident else "research")
                 skill_dir.mkdir(parents=True, exist_ok=True)
-                source = Path(__file__).parent / "skills" / "research" / "SKILL.md"
-                (skill_dir / "SKILL.md").write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+                (skill_dir / "SKILL.md").write_text(manifest["skill"], encoding="utf-8")
                 memory_dir = root / "memory"
                 memory_dir.mkdir(exist_ok=True)
                 notes = self.store.query("SELECT content FROM memories WHERE scope=?", (config["preset"],))
@@ -170,23 +179,38 @@ class Engine:
                 self.store.update_run(rid, status="running", error=None, approval=None)
                 self.store.event(rid, "status", {"status": "running", "resuming": decision is not None})
                 async with AsyncSqliteSaver.from_conn_string(str(self.store.root / "checkpoints.sqlite")) as saver:
-                    graph = self.demo_graph(saver, config, root) if run["mode"] == "demo" else await self.real_graph(saver, config, root)
+                    if is_incident:
+                        from .incident import build_graph
+                        graph = build_graph(self, rid, saver, manifest, root)
+                    else:
+                        graph = self.demo_graph(saver, config, root) if run["mode"] == "demo" else await self.real_graph(saver, config, root)
                     opts = {"configurable": {"thread_id": rid}, "recursion_limit": config["max_steps"]}
                     snapshot = await graph.aget_state(opts)
+                    if is_incident and decision is None:
+                        receipts = self.store.query("SELECT approved FROM approvals WHERE operation_id=?", ("incident-ticket-" + rid,))
+                        if receipts and any(t.interrupts for t in snapshot.tasks):
+                            decision = bool(receipts[0]["approved"])
                     if decision is not None:
-                        if run["mode"] == "demo":
+                        if is_incident or run["mode"] == "demo":
                             payload = {"approved": decision}
                         else:
                             requests = (run["approval"] or {}).get("action_requests", [])
                             payload = {"decisions": [{"type": "approve" if decision else "reject"} for _ in requests]}
                         argument = Command(resume=payload)
+                        if is_incident and not any(t.interrupts for t in snapshot.tasks):
+                            argument = None
                     else:
                         argument = None if snapshot.values else ({"task": run["task"]} if run["mode"] == "demo" else {"messages": [{"role": "user", "content": run["task"]}]})
-                    async with asyncio.timeout(600):
+                    remaining = run["deadline"] - time.time()
+                    if remaining <= 0:
+                        raise RuntimeViolation("Task deadline exhausted; resume does not reset it")
+                    async with asyncio.timeout(remaining):
                         async for update in graph.astream(argument, opts, stream_mode="updates"):
                             for node, value in update.items():
                                 if node == "__interrupt__":
                                     continue
+                                if not is_incident:
+                                    charge(self.store, rid, steps=1)
                                 self.store.event(rid, "step", {"node": node, "output": self.serialize(value)})
                                 if isinstance(value, dict):
                                     for message in value.get("messages", []):
@@ -201,7 +225,7 @@ class Engine:
                         self.store.update_run(rid, status="awaiting_approval", approval=approval)
                         self.store.event(rid, "approval", approval)
                     else:
-                        rejected = run["mode"] == "demo" and not snapshot.values.get("approved", True)
+                        rejected = (is_incident or run["mode"] == "demo") and not snapshot.values.get("approved", True)
                         status = "rejected" if rejected else "completed"
                         self.store.update_run(rid, status=status, approval=None)
                         self.store.event(rid, "status", {"status": status})
@@ -214,8 +238,17 @@ class Engine:
             error = f"{type(exc).__name__}: execution failed; check model configuration, MCP configuration and step budget."
             if isinstance(exc, ValueError) and str(exc).startswith("Set "):
                 error = str(exc)
+            if isinstance(exc, RuntimeViolation):
+                error = str(exc)
             self.store.update_run(rid, status="failed", error=error)
-            self.store.event(rid, "error", {"message": error})
+            if isinstance(exc, RuntimeViolation) and "Approval expired" in str(exc):
+                operations = self.store.query("SELECT * FROM operations WHERE run_id=?", (rid,))
+                if operations:
+                    op = operations[0]
+                    self.store.update_run(rid, approval={"type": "create_incident_ticket",
+                        "operation_id": op["id"], "action_digest": op["payload_hash"],
+                        "payload": json.loads(op["payload"]), "description": "授权已过期，请重新核对并批准工单内容。", "expires_in_seconds": 900})
+            self.store.event(rid, "error", {"message": error, "error_type": type(exc).__name__})
         finally:
             self.store.update_run(rid, elapsed=previous + time.monotonic() - start)
 

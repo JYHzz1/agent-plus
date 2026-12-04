@@ -27,7 +27,7 @@ def test_memory_and_input_contract(tmp_path):
     with TestClient(create_app(tmp_path)) as c:
         assert c.put("/api/memory/research", json={"content": "报告使用中文。"}).status_code == 200
         assert c.get("/api/memory/research").json()["content"] == "报告使用中文。"
-        vid = c.get("/api/versions").json()[0]["id"]
+        vid = next(v["id"] for v in c.get("/api/versions").json() if v["config"]["preset"] == "research")
         response = c.post("/api/runs", json={"version_id": vid, "task": "分析输入", "files": [{"path": "sample.csv", "content": "name,value\na,3"}]})
         assert response.status_code == 201
         rid = response.json()["id"]

@@ -14,15 +14,19 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from .engine import Engine, workspace_path
 from .store import Store, now
+from .runtime import ProcessLock, RuntimeViolation, digest
 
 
 class AgentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    preset: Literal["research", "repository"] = "research"
+    preset: Literal["research", "repository", "incident"] = "research"
     prompt: str = Field(min_length=1, max_length=12000)
     model: str = Field(default="", max_length=200)
     max_steps: int = Field(default=40, ge=5, le=100)
     approval_required: bool = True
+    max_model_calls: int = Field(default=4, ge=1, le=20)
+    max_tokens: int = Field(default=40000, ge=1000, le=500000)
+    max_seconds: int = Field(default=1800, ge=30, le=86400)
 
 
 class VersionInput(BaseModel):
@@ -51,6 +55,7 @@ class MemoryInput(BaseModel):
 
 class ApprovalInput(BaseModel):
     approved: bool
+    action_digest: str | None = None
 
 
 class EvaluationInput(BaseModel):
@@ -64,16 +69,23 @@ def create_app(data_dir=None):
 
     @asynccontextmanager
     async def lifespan(app):
-        # Single application process owns scheduling; do not run multiple Uvicorn workers.
-        for run in store.query("SELECT id FROM runs WHERE status IN ('running','queued')"):
-            engine.launch(run["id"])
-        # An interrupted evaluation must not silently qualify a release.
-        store.execute("UPDATE evaluations SET status='interrupted' WHERE status='running'")
-        yield
-        active = [rid for rid, task in engine.tasks.items() if not task.done()]
-        await engine.shutdown()
-        for rid in active:
-            store.update_run(rid, status="queued")
+        lock = ProcessLock(store.root / "worker.lock")
+        lock.acquire()
+        try:
+            # Never execute a partially uploaded packet after a process crash.
+            store.execute("UPDATE runs SET status='failed',error='Input preparation interrupted; submit again' WHERE status='preparing'")
+            # Single application process owns scheduling; do not run multiple Uvicorn workers.
+            for run in store.query("SELECT id FROM runs WHERE status IN ('running','queued')"):
+                engine.launch(run["id"])
+            # An interrupted evaluation must not silently qualify a release.
+            store.execute("UPDATE evaluations SET status='interrupted' WHERE status='running'")
+            yield
+        finally:
+            active = [rid for rid, task in engine.tasks.items() if not task.done()]
+            await engine.shutdown()
+            for rid in active:
+                store.update_run(rid, status="queued")
+            lock.release()
 
     app = FastAPI(title="Agent Workbench", lifespan=lifespan)
     app.state.store = store
@@ -126,7 +138,16 @@ def create_app(data_dir=None):
         rows = store.query("SELECT * FROM evaluations WHERE version_id=? ORDER BY created DESC LIMIT 1", (vid,))
         if not rows or rows[0]["status"] != "completed" or not json.loads(rows[0]["result"]).get("passed"):
             raise HTTPException(409, "Latest evaluation must pass before publishing")
-        scope = json.loads(rows[0]["result"])["mode"]
+        result = json.loads(rows[0]["result"])
+        if require_version(vid)["config"]["preset"] == "incident":
+            from .runtime import runtime_fingerprint, make_manifest
+            if result.get("runtime") != runtime_fingerprint():
+                raise HTTPException(409, "Runtime changed since evaluation; evaluate again")
+            skill = (Path(__file__).parent / "skills" / "incident" / "SKILL.md").read_text(encoding="utf-8")
+            current = make_manifest(require_version(vid)["config"], result["mode"], skill)
+            if result.get("execution_signature") != digest(current):
+                raise HTTPException(409, "Model, skill or connector changed since evaluation; evaluate again")
+        scope = result.get("suite", result["mode"])
         store.execute("UPDATE versions SET published=1,published_scope=?,published_evaluation_id=? WHERE id=?", (scope, rows[0]["id"], vid))
         return {"version": store.version(vid), "gate_scope": scope}
 
@@ -136,14 +157,30 @@ def create_app(data_dir=None):
 
     @app.post("/api/runs", status_code=201)
     async def add_run(body: RunInput):
-        require_version(body.version_id)
+        version = require_version(body.version_id)
+        if sum(not t.done() for t in engine.tasks.values()) >= 50:
+            raise HTTPException(429, "Task queue is full")
         if sum(len(f.content.encode("utf-8")) for f in body.files) > 1000000:
             raise HTTPException(413, "Input files exceed 1MB total")
         for f in body.files:
             # Inputs stay under a dedicated directory, never overwrite skills or memory.
             if not Path(f.path).name or Path(f.path).is_reserved() or Path(f.path).is_absolute() or any(p in {"..", "."} for p in Path(f.path).parts) or ":" in f.path or "\\" in f.path:
                 raise HTTPException(400, "Invalid input file path")
-        run = store.create_run(body.version_id, body.task, body.mode)
+        if len({f.path for f in body.files}) != len(body.files):
+            raise HTTPException(400, "Duplicate input paths")
+        if version["config"]["preset"] == "incident":
+            from .incident_data import IncidentPacket
+            if body.files and (len(body.files) != 1 or body.files[0].path != "incident.json"):
+                raise HTTPException(400, "Incident input must be one normalized incident.json packet")
+            if body.files:
+                try:
+                    IncidentPacket.model_validate_json(body.files[0].content)
+                except ValueError:
+                    raise HTTPException(422, "Invalid normalized incident packet") from None
+        try:
+            run = store.create_run(body.version_id, body.task, body.mode, status="preparing")
+        except RuntimeViolation as exc:
+            raise HTTPException(409, str(exc)) from None
         for f in body.files:
             dest = workspace_path(engine.workspace(run["id"]) / "inputs", f.path)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -160,13 +197,41 @@ def create_app(data_dir=None):
     @app.post("/api/runs/{rid}/approve")
     async def approve(rid: str, body: ApprovalInput):
         run = require_run(rid)
-        if run["status"] != "awaiting_approval":
+        incident = (run["manifest"] or {}).get("config", {}).get("preset") == "incident"
+        if run["status"] != "awaiting_approval" and not (incident and run["status"] == "failed" and run["approval"]):
             raise HTTPException(409, "Run is not awaiting approval")
         try:
+            if rid in engine.tasks and not engine.tasks[rid].done():
+                raise ValueError("Run is already executing")
+            if incident:
+                from .incident import record_approval
+                record_approval(store, rid, body.approved, body.action_digest)
             engine.launch(rid, body.approved)
         except ValueError as exc:
             raise HTTPException(409, str(exc))
         return {"accepted": True}
+
+    @app.get("/api/runs/{rid}/inspection")
+    def inspection(rid: str):
+        run = require_run(rid)
+        operations = store.query("SELECT * FROM operations WHERE run_id=?", (rid,))
+        for op in operations:
+            op["payload"] = json.loads(op["payload"])
+            op["authorization"] = store.query("SELECT * FROM approvals WHERE operation_id=?", (op["id"],))
+        manifest = run["manifest"] or {}
+        return {"manifest": manifest, "manifest_hash": digest(manifest), "operations": operations,
+                "budget": {k: run[k] for k in ("deadline", "used_steps", "model_calls", "reserved_tokens", "tokens")},
+                "validation": run["validation"], "ticket": run["ticket"], "identity_scope": "single-user local operator; no enterprise IAM"}
+
+    @app.get("/api/tickets")
+    def tickets():
+        from .tickets import TicketService
+        return TicketService(store.root).list()
+
+    @app.get("/api/incidents/example")
+    def incident_example():
+        from .incident_data import fixture
+        return fixture().model_dump()
 
     @app.post("/api/runs/{rid}/resume")
     async def resume(rid: str):
@@ -257,6 +322,10 @@ def create_app(data_dir=None):
         return rows
 
     async def evaluate(eid, body):
+        if require_version(body.version_id)["config"]["preset"] == "incident":
+            from .incident_eval import evaluate_incidents
+            await evaluate_incidents(store, engine, eid, body)
+            return
         cases = ["比较 Deep Agents 和 LangGraph，生成带来源的 report.md。",
                  "整理 Agent 平台的执行、上下文与沙箱能力，生成 report.md 并列出限制。"]
         result = {"mode": body.mode, "scope": "workflow smoke and artifact contract; not semantic quality", "cases": [], "passed": False}
