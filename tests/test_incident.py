@@ -62,6 +62,26 @@ def test_incident_rejection_is_not_completion(tmp_path):
         assert c.get("/api/tickets").json() == []
 
 
+def test_approval_waits_for_previous_worker_cleanup(tmp_path):
+    with TestClient(create_app(tmp_path)) as c:
+        engine = c.app.state.engine
+        execute = engine.execute
+
+        async def delayed_cleanup(rid, decision=None):
+            await execute(rid, decision)
+            if engine.store.run(rid)["status"] == "awaiting_approval":
+                await asyncio.sleep(.3)
+
+        engine.execute = delayed_cleanup
+        rid = start_incident(c)
+        run = wait_run(c, rid, {"awaiting_approval"})
+        assert not engine.tasks[rid].done()
+        response = c.post(f"/api/runs/{rid}/approve", json={"approved": False,
+                          "action_digest": run["approval"]["action_digest"]})
+        assert response.status_code == 200, response.text
+        assert wait_run(c, rid, {"rejected", "failed"})["status"] == "rejected"
+
+
 @pytest.mark.parametrize("point", ["before_create", "after_receiver_commit", "after_ledger_commit"])
 def test_real_process_crash_does_not_duplicate_ticket(tmp_path, point):
     store = Store(tmp_path)

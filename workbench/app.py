@@ -213,6 +213,12 @@ def create_app(data_dir=None):
     @app.post("/api/runs/{rid}/approve")
     async def approve(rid: str, body: ApprovalInput):
         run = require_run(rid)
+        previous = engine.tasks.get(rid)
+        if run["status"] == "awaiting_approval" and previous and not previous.done():
+            # The interrupt is persisted before saver cleanup and final accounting.
+            # Finish that cleanup instead of rejecting an immediately clicked approval.
+            await asyncio.shield(previous)
+            run = require_run(rid)
         incident = (run["manifest"] or {}).get("config", {}).get("preset") == "incident"
         if run["status"] != "awaiting_approval" and not (incident and run["status"] == "failed" and run["approval"]):
             raise HTTPException(409, "Run is not awaiting approval")
