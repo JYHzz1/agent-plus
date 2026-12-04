@@ -108,11 +108,19 @@ class Store:
     def versions(self):
         return [self.version(r["id"]) for r in self.query("SELECT id FROM versions ORDER BY created DESC")]
 
+    def execution_manifest(self, config, mode, skill):
+        from .runtime import make_manifest
+        manifest = make_manifest(config, mode, skill)
+        if config["preset"] == "incident" and config.get("rag_enabled", True):
+            from .knowledge import KnowledgeBase
+            manifest["knowledge"] = KnowledgeBase(self).snapshot(config.get("knowledge_release"))
+        return manifest
+
     def create_run(self, vid, task, mode, status="queued"):
-        from .runtime import canonical, make_manifest
+        from .runtime import canonical
         config = self.version(vid)["config"]
         skill_path = Path(__file__).parent / "skills" / ("incident" if config["preset"] == "incident" else "research") / "SKILL.md"
-        manifest = make_manifest(config, mode, skill_path.read_text(encoding="utf-8"))
+        manifest = self.execution_manifest(config, mode, skill_path.read_text(encoding="utf-8"))
         rid = uuid.uuid4().hex[:12]
         self.execute("INSERT INTO runs(id,version_id,task,mode,status,created,updated,manifest,deadline) VALUES(?,?,?,?,?,?,?,?,?)",
                      (rid, vid, task, mode, status, now(), now(), canonical(manifest), time.time() + config.get("max_seconds", 1800)))

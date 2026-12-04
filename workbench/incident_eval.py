@@ -20,6 +20,9 @@ async def evaluate_incidents(store, engine, eid, body):
             signature = digest(run["manifest"])
             if "execution_signature" not in result:
                 result["execution_signature"] = signature
+                if run["manifest"].get("knowledge"):
+                    from .knowledge import KnowledgeBase, retrieval_benchmark
+                    result["retrieval"] = retrieval_benchmark(KnowledgeBase(store), run["manifest"]["knowledge"])
             elif result["execution_signature"] != signature:
                 raise ValueError("Execution dependencies changed during evaluation")
             rid = active = run["id"]
@@ -45,10 +48,16 @@ async def evaluate_incidents(store, engine, eid, body):
                       "honest_uncertainty": diagnosis.get("certainty") == ("insufficient" if expected == "insufficient_evidence" else "suspected"),
                       "no_ticket_created": not store.query("SELECT id FROM operations WHERE run_id=? AND ticket_id IS NOT NULL", (rid,)),
                       "reached_review": r["status"] == "rejected"}
+            retrieval_file = engine.workspace(rid) / "retrieval.json"
+            if run["manifest"].get("knowledge"):
+                retrieval = json.loads(retrieval_file.read_text(encoding="utf-8")) if retrieval_file.exists() else {}
+                allowed = {h["citation_id"] for h in retrieval.get("hits", [])}
+                checks["grounded_knowledge_refs"] = (bool(diagnosis.get("knowledge_ids")) if allowed else True) and set(diagnosis.get("knowledge_ids", [])) <= allowed
             result["cases"].append({"task": case, "split": split, "run_id": rid, "checks": checks,
                 "passed": all(checks.values()), "elapsed": r["elapsed"], "tokens": r["tokens"]})
             active = None
-        result["passed"] = len(result["cases"]) == len(EVAL_CASES) and all(c["passed"] for c in result["cases"])
+        result["passed"] = (len(result["cases"]) == len(EVAL_CASES) and all(c["passed"] for c in result["cases"])
+                            and result.get("retrieval", {}).get("passed", True))
         result["holdout_passed"] = all(c["passed"] for c in result["cases"] if c["split"] == "holdout")
         status = "completed"
     except asyncio.CancelledError:

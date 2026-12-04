@@ -10,3 +10,5 @@ footer{flex-wrap:wrap}
 @media(max-width:1100px){.run-layout{grid-template-columns:minmax(0,1fr)}}
 
 .runtime-panel{margin:0 25px 20px;padding:16px;border:1px solid #d5e6e3;border-radius:8px;background:#f5faf9;font-size:12px}.runtime-panel h3{margin:0 0 10px;font-size:13px}.runtime-panel pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;font-size:11px}.scenario-note{font-size:11px;line-height:1.8;color:#74818b}#incident-example{white-space:normal;width:100%}
+
+.knowledge-passage{white-space:pre-wrap;overflow-wrap:anywhere}#knowledge-view code{overflow-wrap:anywhere;font-size:11px}#kb-releases{margin-bottom:20px}

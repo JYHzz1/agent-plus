@@ -49,7 +49,7 @@ def test_incident_review_and_verified_outcome(tmp_path):
         assert run["ticket"]["verified"]
         inspection = c.get(f"/api/runs/{rid}/inspection").json()
         assert inspection["operations"][0]["authorization"][0]["actor"] == "local-operator"
-        assert inspection["budget"]["used_steps"] == 5
+        assert inspection["budget"]["used_steps"] == 6
         assert c.get(f"/api/runs/{rid}/artifacts/ticket.json").status_code == 200
 
 

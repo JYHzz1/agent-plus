@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, ConfigDict
 from .engine import Engine, workspace_path
 from .store import Store, now
 from .runtime import ProcessLock, RuntimeViolation, digest
+from .knowledge import KnowledgeBase, KnowledgeBundle, retrieval_benchmark
 
 
 class AgentConfig(BaseModel):
@@ -27,6 +28,8 @@ class AgentConfig(BaseModel):
     max_model_calls: int = Field(default=4, ge=1, le=20)
     max_tokens: int = Field(default=40000, ge=1000, le=500000)
     max_seconds: int = Field(default=1800, ge=30, le=86400)
+    rag_enabled: bool = True
+    knowledge_release: str = Field(default="", max_length=80)
 
 
 class VersionInput(BaseModel):
@@ -61,6 +64,17 @@ class ApprovalInput(BaseModel):
 class EvaluationInput(BaseModel):
     version_id: str
     mode: Literal["demo", "model"] = "demo"
+
+
+class KnowledgeQuery(BaseModel):
+    query: str = Field(min_length=1, max_length=2400)
+    service: str = Field(default="payment-api", min_length=1, max_length=100)
+    release_id: str | None = Field(default=None, max_length=80)
+    top_k: int = Field(default=3, ge=1, le=5)
+
+
+class KnowledgeEvaluationInput(BaseModel):
+    release_id: str | None = Field(default=None, max_length=80)
 
 
 def create_app(data_dir=None):
@@ -144,9 +158,9 @@ def create_app(data_dir=None):
             if result.get("runtime") != runtime_fingerprint():
                 raise HTTPException(409, "Runtime changed since evaluation; evaluate again")
             skill = (Path(__file__).parent / "skills" / "incident" / "SKILL.md").read_text(encoding="utf-8")
-            current = make_manifest(require_version(vid)["config"], result["mode"], skill)
+            current = store.execution_manifest(require_version(vid)["config"], result["mode"], skill)
             if result.get("execution_signature") != digest(current):
-                raise HTTPException(409, "Model, skill or connector changed since evaluation; evaluate again")
+                raise HTTPException(409, "Model, skill, knowledge release or connector changed since evaluation; evaluate again")
         scope = result.get("suite", result["mode"])
         store.execute("UPDATE versions SET published=1,published_scope=?,published_evaluation_id=? WHERE id=?", (scope, rows[0]["id"], vid))
         return {"version": store.version(vid), "gate_scope": scope}
@@ -181,6 +195,8 @@ def create_app(data_dir=None):
             run = store.create_run(body.version_id, body.task, body.mode, status="preparing")
         except RuntimeViolation as exc:
             raise HTTPException(409, str(exc)) from None
+        except ValueError:
+            raise HTTPException(422, "Invalid or missing knowledge release") from None
         for f in body.files:
             dest = workspace_path(engine.workspace(run["id"]) / "inputs", f.path)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -219,9 +235,12 @@ def create_app(data_dir=None):
             op["payload"] = json.loads(op["payload"])
             op["authorization"] = store.query("SELECT * FROM approvals WHERE operation_id=?", (op["id"],))
         manifest = run["manifest"] or {}
+        rows = store.query("SELECT result FROM step_results WHERE run_id=? AND node='retrieve'", (rid,))
         return {"manifest": manifest, "manifest_hash": digest(manifest), "operations": operations,
                 "budget": {k: run[k] for k in ("deadline", "used_steps", "model_calls", "reserved_tokens", "tokens")},
-                "validation": run["validation"], "ticket": run["ticket"], "identity_scope": "single-user local operator; no enterprise IAM"}
+                "validation": run["validation"], "ticket": run["ticket"],
+                "retrieval": json.loads(rows[0]["result"]).get("knowledge") if rows else None,
+                "identity_scope": "single-user local operator; no enterprise IAM"}
 
     @app.get("/api/tickets")
     def tickets():
@@ -232,6 +251,42 @@ def create_app(data_dir=None):
     def incident_example():
         from .incident_data import fixture
         return fixture().model_dump()
+
+    @app.get("/api/knowledge/releases")
+    def knowledge_releases():
+        return KnowledgeBase(store).list()
+
+    @app.get("/api/knowledge/example")
+    def knowledge_example():
+        return json.loads((Path(__file__).parent / "knowledge" / "payment.json").read_text(encoding="utf-8"))
+
+    @app.post("/api/knowledge/releases", status_code=201)
+    def add_knowledge(body: KnowledgeBundle):
+        release = KnowledgeBase(store).create(body)
+        return {"id": release["id"], "name": release["name"], "chunk_count": len(release["index"]["chunks"])}
+
+    @app.post("/api/knowledge/releases/{release_id}/activate")
+    def activate_knowledge(release_id: str):
+        try:
+            return KnowledgeBase(store).activate(release_id)
+        except ValueError:
+            raise HTTPException(404, "Knowledge release not found") from None
+
+    @app.post("/api/knowledge/search")
+    def search_knowledge(body: KnowledgeQuery):
+        try:
+            kb = KnowledgeBase(store)
+            return kb.retrieve(body.query, body.service, kb.snapshot(body.release_id), body.top_k)
+        except ValueError:
+            raise HTTPException(422, "Invalid knowledge release or index") from None
+
+    @app.post("/api/knowledge/evaluate")
+    def evaluate_knowledge(body: KnowledgeEvaluationInput):
+        try:
+            kb = KnowledgeBase(store)
+            return retrieval_benchmark(kb, kb.snapshot(body.release_id))
+        except ValueError:
+            raise HTTPException(422, "Invalid knowledge release or index") from None
 
     @app.post("/api/runs/{rid}/resume")
     async def resume(rid: str):
